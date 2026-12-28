@@ -3351,12 +3351,13 @@ void CompressibleSolver::setRDeltaT() {
     };
     logScale("Flow time scale min/max");
     if (smoothingCoeff < 1) {
-        std::vector<scalar> h = rDeltaT_.toHost();
-        if (parallel::nRanks() > 1 || ctx.nGhosts() > 0)
+        if (parallel::nRanks() > 1 || ctx.nGhosts() > 0) {
+            std::vector<scalar> h = rDeltaT_.toHost();
             fv::fvc::smooth(*polyMesh_, h, smoothingCoeff, ltsProcs_, &ctx.mesh().couplings());
-        else
-            fv::fvc::smooth(*polyMesh_, h, smoothingCoeff);
-        rDeltaT_.assign(h);
+            rDeltaT_.assign(h);
+        } else {
+            fv::fvc::smooth(ctx.mesh(), rDeltaT_, smoothingCoeff);
+        }
     }
     logScale("Smoothed flow time scale min/max");
     // The registered field: boundary = owner value (extrapolatedCalculated),

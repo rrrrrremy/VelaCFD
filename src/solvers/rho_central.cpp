@@ -603,12 +603,13 @@ void RhoCentralSolver::setRDeltaTFoundation() {
         parallel_for(ctx.nBoundaryFaces(), VELA_LAMBDA(label b) { ob[b] = rd[m.owner[nInt + b]]; });
         rDeltaTField_->evaluateCoupled();
     }
-    std::vector<scalar> h = rDeltaT_.toHost();
-    if (parallel::nRanks() > 1 || ctx.nGhosts() > 0)
+    if (parallel::nRanks() > 1 || ctx.nGhosts() > 0) {
+        std::vector<scalar> h = rDeltaT_.toHost();
         fv::fvc::smooth(*polyMesh_, h, smoothingCoeff, ltsProcs_, &ctx.mesh().couplings());
-    else
-        fv::fvc::smooth(*polyMesh_, h, smoothingCoeff);
-    rDeltaT_.assign(h);
+        rDeltaT_.assign(h);
+    } else {
+        fv::fvc::smooth(ctx.mesh(), rDeltaT_, smoothingCoeff);
+    }
     const scalar* rs = rDeltaT_.data();
     rDeltaTField_->setInternal(rDeltaT_);
     rDeltaTField_->updateGhosts();
@@ -657,12 +658,13 @@ void RhoCentralSolver::setRDeltaTCentral() {
         rDeltaTField_->evaluateCoupled();
     }
     if (smoothingCoeff < 1) {
-        std::vector<scalar> h = rDeltaT_.toHost();
-        if (parallel::nRanks() > 1 || ctx.nGhosts() > 0)
+        if (parallel::nRanks() > 1 || ctx.nGhosts() > 0) {
+            std::vector<scalar> h = rDeltaT_.toHost();
             fv::fvc::smooth(*polyMesh_, h, smoothingCoeff, ltsProcs_, &ctx.mesh().couplings());
-        else
-            fv::fvc::smooth(*polyMesh_, h, smoothingCoeff);
-        rDeltaT_.assign(h);
+            rDeltaT_.assign(h);
+        } else {
+            fv::fvc::smooth(ctx.mesh(), rDeltaT_, smoothingCoeff);
+        }
     }
     // v1912 smooth ends with correctBoundaryConditions (extrapolatedCalculated).
     rDeltaTField_->setInternal(rDeltaT_);

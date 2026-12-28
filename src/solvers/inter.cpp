@@ -2017,28 +2017,30 @@ void InterSolver::setRDeltaT() {
     };
     logScale("Flow time scale min/max");
     if (smoothingCoeff < 1 || nAlphaSpreadIter > 0 || nAlphaSweepIter > 0) {
-        std::vector<scalar> h = rDeltaT_.toHost();
-        const std::vector<scalar> a0 = alpha1_->internal().toHost();
-        const PolyMesh& pm = *polyMesh_;
-        h.resize(static_cast<std::size_t>(nc));
-        const std::vector<scalar> a(a0.begin(), a0.begin() + nc);
-        // PolyMesh face numbering (the FvMesh's puts coupled faces after the
-        // internal ones).
-        if (!ltsGeometry_) ltsGeometry_ = std::make_unique<MeshGeometry>(computeGeometry(pm));
-        const MeshGeometry& g = *ltsGeometry_;
         if (parallel::nRanks() > 1 || ctx.nGhosts() > 0) {
+            std::vector<scalar> h = rDeltaT_.toHost();
+            const std::vector<scalar> a0 = alpha1_->internal().toHost();
+            const PolyMesh& pm = *polyMesh_;
+            h.resize(static_cast<std::size_t>(nc));
+            const std::vector<scalar> a(a0.begin(), a0.begin() + nc);
+            // PolyMesh face numbering (the FvMesh's puts coupled faces after the
+            // internal ones).
+            if (!ltsGeometry_) ltsGeometry_ = std::make_unique<MeshGeometry>(computeGeometry(pm));
+            const MeshGeometry& g = *ltsGeometry_;
             // Coupled patches: the waves cross cyclic and processor faces.
             if (smoothingCoeff < 1) fv::fvc::smooth(pm, h, smoothingCoeff, ltsProcs_, &ctx.mesh().couplings());
             if (nAlphaSpreadIter > 0)
                 fv::fvc::spread(pm, h, a, nAlphaSpreadIter, alphaSpreadDiff, ltsProcs_, &ctx.mesh().couplings());
             if (nAlphaSweepIter > 0)
                 fv::fvc::sweep(pm, g, h, a, nAlphaSweepIter, alphaSpreadDiff, ltsProcs_, &ctx.mesh().couplings());
+            rDeltaT_.assign(h);
         } else {
-            if (smoothingCoeff < 1) fv::fvc::smooth(pm, h, smoothingCoeff);
-            if (nAlphaSpreadIter > 0) fv::fvc::spread(pm, h, a, nAlphaSpreadIter, alphaSpreadDiff);
-            if (nAlphaSweepIter > 0) fv::fvc::sweep(pm, g, h, a, nAlphaSweepIter, alphaSpreadDiff);
+            if (smoothingCoeff < 1) fv::fvc::smooth(ctx.mesh(), rDeltaT_, smoothingCoeff);
+            if (nAlphaSpreadIter > 0)
+                fv::fvc::spread(ctx.mesh(), rDeltaT_, alpha1_->internal(), nAlphaSpreadIter, alphaSpreadDiff);
+            if (nAlphaSweepIter > 0)
+                fv::fvc::sweep(ctx.mesh(), rDeltaT_, alpha1_->internal(), nAlphaSweepIter, alphaSpreadDiff);
         }
-        rDeltaT_.assign(h);
     }
     logScale("Smoothed flow time scale min/max");
     // Limit the rate of change: the time scale grows by at most a fraction

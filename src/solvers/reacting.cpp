@@ -202,14 +202,15 @@ void CompressibleSolver::setRDeltaTReacting(bool parcel, const scalar* hsTrans) 
         }
     }
     if (smoothingCoeff < 1) {
-        std::vector<scalar> h = rDeltaT_.toHost();
-        // (Decomposed: the wave crosses the processor patches, as in
-        // OpenFOAM's FaceCellWave.)
-        if (parallel::nRanks() > 1 || ctx.nGhosts() > 0)
+        if (parallel::nRanks() > 1 || ctx.nGhosts() > 0) {
+            std::vector<scalar> h = rDeltaT_.toHost();
+            // (Decomposed: the wave crosses the processor patches, as in
+            // OpenFOAM's FaceCellWave.)
             fv::fvc::smooth(*polyMesh_, h, smoothingCoeff, ltsProcs_, &ctx.mesh().couplings());
-        else
-            fv::fvc::smooth(*polyMesh_, h, smoothingCoeff);
-        rDeltaT_.assign(h);
+            rDeltaT_.assign(h);
+        } else {
+            fv::fvc::smooth(ctx.mesh(), rDeltaT_, smoothingCoeff);
+        }
     }
     // Limit the rate of change: the time scale grows by at most a fraction
     // of the old one (from the third step on).

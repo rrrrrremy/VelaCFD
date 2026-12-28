@@ -5366,11 +5366,14 @@ void TwoPhaseEulerSolver::setRDeltaT() {
                 rd[c] = maxS(rMax, sum / ((2 * maxCo) * v.m.V[c]));
             });
     }
-    {
+    if (parallel::nRanks() > 1 || ctx.nGhosts() > 0) {
         std::vector<scalar> h = rDeltaT_->internal().toHost();
         h.resize(static_cast<std::size_t>(nc));
         fv::fvc::smooth(*polyMesh_, h, smoothingCoeff, ltsProcs_);
         rDeltaT_->setInternal(h);
+    } else {
+        fv::fvc::smooth(ctx.mesh(), rDeltaT_->internal(), smoothingCoeff);
+        rDeltaT_->touch();
     }
     {
         // extrapolatedCalculated: the boundary takes the (smoothed) cell

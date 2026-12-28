@@ -22,7 +22,9 @@
 
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 
+#include "vela/core/exec.hpp"
 #include "vela/parallel/comm.hpp"
 
 namespace vela::fv::fvc {
@@ -569,6 +571,343 @@ void sweep(const PolyMesh& m, const MeshGeometry& g, std::vector<scalar>& field,
     for (std::size_t c = 0; c < field.size(); ++c) {
         if (cells[c].valid() && cells[c].value > field[c]) field[c] = static_cast<scalar>(cells[c].value);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Device-resident (CUDA / OpenMP) overloads for uncoupled meshes (nGhosts == 0).
+// ---------------------------------------------------------------------------
+
+void smooth(const FvMesh& mesh, Array<scalar>& field, scalar coeff) {
+    if (mesh.nGhosts() > 0)
+        throw std::runtime_error("fvc::smooth(FvMesh): coupled patches (nGhosts > 0) require the host overload");
+    const FvMeshView m = mesh.view();
+    const label nc = m.nCells;
+    const label nInt = m.nInternalFaces;
+    if (coeff >= scalar(1) || nc <= 1 || nInt <= 0) return;
+
+    const double maxRatio = 1.0 + double(coeff);
+    const double invMaxRatio = 1.0 / maxRatio;
+    const double threshRatio = (1.0 + double(kPropagationTol)) * maxRatio;
+    const double small = kSmall;
+    const double vSmall = kVSmall;
+    const double great = kGreat;
+
+    Array<scalar> scratch(nc);
+    Array<int> changedDev(1);
+    scalar* src = field.data();
+    scalar* dst = scratch.data();
+    int* chg = changedDev.data();
+
+    const auto runStep = [&](const scalar* in, scalar* out, bool trackChanged) {
+        if (trackChanged) {
+            parallel_for(1, VELA_LAMBDA(label) { chg[0] = 0; });
+            parallel_for(
+                nc, VELA_LAMBDA(label c) {
+                    const double vc = double(in[c]);
+                    double best = -great;
+                    for (label j = m.cellFaceOffsets[c]; j < m.cellFaceOffsets[c + 1]; ++j) {
+                        const label f = m.cellFaces[j];
+                        if (f >= nInt) continue;
+                        const label nbr = m.otherCell(c, f);
+                        const double vn = double(in[nbr]);
+                        if (vn > best) best = vn;
+                    }
+                    double vnew = vc;
+                    bool upd = false;
+                    if (best > -small) {
+                        if (vc <= -small || vc < vSmall) {
+                            if (best > maxRatio * vc && best > vSmall) {
+                                vnew = best * invMaxRatio;
+                                upd = true;
+                            }
+                        } else if (best > threshRatio * vc) {
+                            vnew = best * invMaxRatio;
+                            upd = true;
+                        }
+                    }
+                    out[c] = static_cast<scalar>(vnew);
+                    if (upd) {
+#if !defined(VELA_ENABLE_CUDA) && defined(_OPENMP)
+#pragma omp atomic write
+#endif
+                        chg[0] = 1;
+                    }
+                });
+        } else {
+            parallel_for(
+                nc, VELA_LAMBDA(label c) {
+                    const double vc = double(in[c]);
+                    double best = -great;
+                    for (label j = m.cellFaceOffsets[c]; j < m.cellFaceOffsets[c + 1]; ++j) {
+                        const label f = m.cellFaces[j];
+                        if (f >= nInt) continue;
+                        const label nbr = m.otherCell(c, f);
+                        const double vn = double(in[nbr]);
+                        if (vn > best) best = vn;
+                    }
+                    double vnew = vc;
+                    if (best > -small) {
+                        if (vc <= -small || vc < vSmall) {
+                            if (best > maxRatio * vc && best > vSmall) vnew = best * invMaxRatio;
+                        } else if (best > threshRatio * vc) {
+                            vnew = best * invMaxRatio;
+                        }
+                    }
+                    out[c] = static_cast<scalar>(vnew);
+                });
+        }
+    };
+
+    // Check convergence at the end of geometrically growing batches (2, 4, 8, ...)
+    // so small meshes exit quickly while large 200+ hop meshes avoid per-iteration
+    // host synchronization.
+    label iter = 0;
+    label batch = 2;
+    while (iter < nc) {
+        const label b = (iter + batch <= nc) ? batch : (nc - iter);
+        for (label k = 0; k < b; ++k) {
+            runStep(src, dst, k + 1 == b);
+            std::swap(src, dst);
+        }
+        iter += b;
+        int hostChanged = 0;
+        mem::copyBackendToHost(&hostChanged, chg, sizeof(int));
+        if (hostChanged == 0) break;
+        if (batch < 8) batch *= 2;
+    }
+    if (src != field.data()) {
+        mem::copyBackendToBackend(field.data(), src, sizeof(scalar) * static_cast<std::size_t>(nc));
+    }
+}
+
+void spread(const FvMesh& mesh, Array<scalar>& field, const Array<scalar>& alpha, label nLayers, scalar alphaDiff) {
+    if (mesh.nGhosts() > 0)
+        throw std::runtime_error("fvc::spread(FvMesh): coupled patches (nGhosts > 0) require the host overload");
+    const FvMeshView m = mesh.view();
+    const label nc = m.nCells;
+    const label nInt = m.nInternalFaces;
+    if (nLayers <= 0 || nc <= 0 || nInt <= 0) return;
+
+    const double tolScale = 1.0 + double(kPropagationTol);
+    const double small = kSmall;
+    const double vSmall = kVSmall;
+    const double great = kGreat;
+
+    Array<double> faceVal(nInt);
+    Array<unsigned char> faceAct(nInt);
+    Array<unsigned char> cellAct(nc);
+
+    scalar* cv = field.data();
+    const scalar* a = alpha.data();
+    double* fv = faceVal.data();
+    unsigned char* fAct = faceAct.data();
+    unsigned char* cAct = cellAct.data();
+
+    // Seed internal faces where alpha jumps by more than alphaDiff.
+    parallel_for(
+        nInt, VELA_LAMBDA(label f) {
+            const label o = m.owner[f], n = m.neighbour[f];
+            const scalar da = a[o] - a[n];
+            if ((da < 0 ? -da : da) > alphaDiff) {
+                const scalar fo = cv[o], fn = cv[n];
+                fv[f] = double(fo > fn ? fo : fn);
+                fAct[f] = 1;
+            } else {
+                fv[f] = -great;
+                fAct[f] = 0;
+            }
+        });
+
+    for (label iter = 0; iter < nLayers; ++iter) {
+        // faceToCell
+        parallel_for(
+            nc, VELA_LAMBDA(label c) {
+                double best = -great;
+                for (label j = m.cellFaceOffsets[c]; j < m.cellFaceOffsets[c + 1]; ++j) {
+                    const label f = m.cellFaces[j];
+                    if (f >= nInt || fAct[f] == 0) continue;
+                    const double vf = fv[f];
+                    if (vf > best) best = vf;
+                }
+                const double vc = double(cv[c]);
+                bool upd = false;
+                if (best > -small) {
+                    if (vc <= -small || vc < vSmall || best > tolScale * vc) {
+                        cv[c] = static_cast<scalar>(best);
+                        upd = true;
+                    }
+                }
+                cAct[c] = upd ? 1 : 0;
+            });
+        if (iter + 1 >= nLayers) break;
+        // cellToFace
+        parallel_for(
+            nInt, VELA_LAMBDA(label f) {
+                const label o = m.owner[f], n = m.neighbour[f];
+                double best = -great;
+                if (cAct[o] != 0) best = double(cv[o]);
+                if (cAct[n] != 0) {
+                    const double vn = double(cv[n]);
+                    if (vn > best) best = vn;
+                }
+                const double vf = fv[f];
+                bool upd = false;
+                if (best > -small) {
+                    if (vf <= -small || vf < vSmall || best > tolScale * vf) {
+                        fv[f] = best;
+                        upd = true;
+                    }
+                }
+                fAct[f] = upd ? 1 : 0;
+            });
+    }
+}
+
+void sweep(const FvMesh& mesh, Array<scalar>& field, const Array<scalar>& alpha, label nLayers, scalar alphaDiff) {
+    if (mesh.nGhosts() > 0)
+        throw std::runtime_error("fvc::sweep(FvMesh): coupled patches (nGhosts > 0) require the host overload");
+    const FvMeshView m = mesh.view();
+    const label nc = m.nCells;
+    const label nInt = m.nInternalFaces;
+    if (nLayers <= 0 || nc <= 0 || nInt <= 0) return;
+
+    const double small = kSmall;
+    const double great = kGreat;
+
+    Array<double> faceVal(nInt);
+    Array<Vec3> faceOrig(nInt);
+    Array<unsigned char> faceAct(nInt);
+    Array<double> cellVal(nc);
+    Array<Vec3> cellOrig(nc);
+    Array<unsigned char> cellAct(nc);
+
+    scalar* rd = field.data();
+    const scalar* a = alpha.data();
+    double* fv = faceVal.data();
+    Vec3* fo = faceOrig.data();
+    unsigned char* fAct = faceAct.data();
+    double* cv = cellVal.data();
+    Vec3* co = cellOrig.data();
+    unsigned char* cAct = cellAct.data();
+
+    // Seed internal faces across which alpha jumps by more than alphaDiff.
+    parallel_for(
+        nInt, VELA_LAMBDA(label f) {
+            const label o = m.owner[f], n = m.neighbour[f];
+            const scalar da = a[o] - a[n];
+            if ((da < 0 ? -da : da) > alphaDiff) {
+                const scalar r0 = rd[o], r1 = rd[n];
+                fv[f] = double(r0 > r1 ? r0 : r1);
+                fo[f] = m.Cf[f];
+                fAct[f] = 1;
+            } else {
+                fv[f] = -great;
+                fo[f] = Vec3{scalar(great), scalar(great), scalar(great)};
+                fAct[f] = 0;
+            }
+        });
+    parallel_for(
+        nc, VELA_LAMBDA(label c) {
+            cv[c] = -great;
+            co[c] = Vec3{scalar(great), scalar(great), scalar(great)};
+            cAct[c] = 0;
+        });
+
+    for (label iter = 0; iter < nLayers; ++iter) {
+        // faceToCell
+        parallel_for(
+            nc, VELA_LAMBDA(label c) {
+                double val = cv[c];
+                Vec3 orig = co[c];
+                const Vec3 pos = m.C[c];
+                bool upd = false;
+                for (label j = m.cellFaceOffsets[c]; j < m.cellFaceOffsets[c + 1]; ++j) {
+                    const label f = m.cellFaces[j];
+                    if (f >= nInt || fAct[f] == 0) continue;
+                    const double nval = fv[f];
+                    if (nval <= -small) continue;
+                    const Vec3 norig = fo[f];
+                    if (orig.x == norig.x && orig.y == norig.y && orig.z == norig.z) continue;
+                    if (val <= -small) {
+                        val = nval;
+                        orig = norig;
+                        upd = true;
+                    } else {
+                        const Vec3 d = pos - orig;
+                        const double myDist2 = double(dot(d, d));
+                        if (myDist2 < small) {
+                            if (nval > val) {
+                                val = nval;
+                                orig = norig;
+                                upd = true;
+                            }
+                        } else {
+                            const Vec3 dn = pos - norig;
+                            if (double(dot(dn, dn)) < myDist2) {
+                                val = nval;
+                                orig = norig;
+                                upd = true;
+                            }
+                        }
+                    }
+                }
+                if (upd) {
+                    cv[c] = val;
+                    co[c] = orig;
+                }
+                cAct[c] = upd ? 1 : 0;
+            });
+        if (iter + 1 >= nLayers) break;
+        // cellToFace
+        parallel_for(
+            nInt, VELA_LAMBDA(label f) {
+                double val = fv[f];
+                Vec3 orig = fo[f];
+                const Vec3 pos = m.Cf[f];
+                bool upd = false;
+                const label cs[2] = {m.owner[f], m.neighbour[f]};
+                for (int k = 0; k < 2; ++k) {
+                    const label c = cs[k];
+                    if (cAct[c] == 0) continue;
+                    const double nval = cv[c];
+                    if (nval <= -small) continue;
+                    const Vec3 norig = co[c];
+                    if (orig.x == norig.x && orig.y == norig.y && orig.z == norig.z) continue;
+                    if (val <= -small) {
+                        val = nval;
+                        orig = norig;
+                        upd = true;
+                    } else {
+                        const Vec3 d = pos - orig;
+                        const double myDist2 = double(dot(d, d));
+                        if (myDist2 < small) {
+                            if (nval > val) {
+                                val = nval;
+                                orig = norig;
+                                upd = true;
+                            }
+                        } else {
+                            const Vec3 dn = pos - norig;
+                            if (double(dot(dn, dn)) < myDist2) {
+                                val = nval;
+                                orig = norig;
+                                upd = true;
+                            }
+                        }
+                    }
+                }
+                if (upd) {
+                    fv[f] = val;
+                    fo[f] = orig;
+                }
+                fAct[f] = upd ? 1 : 0;
+            });
+    }
+
+    parallel_for(
+        nc, VELA_LAMBDA(label c) {
+            if (cv[c] > -small && cv[c] > double(rd[c])) rd[c] = static_cast<scalar>(cv[c]);
+        });
 }
 
 }  // namespace vela::fv::fvc

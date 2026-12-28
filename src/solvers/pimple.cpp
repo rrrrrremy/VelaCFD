@@ -121,10 +121,14 @@ void PimpleSolver::setRDeltaT() {
         log_ << what << " = " << num(mn) << ", " << num(mx) << "\n";
     };
     if (smoothingCoeff < 1) {
-        std::vector<scalar> h = rDeltaT_->internal().toHost();
-        h.resize(static_cast<std::size_t>(nc));
-        fv::fvc::smooth(*polyMesh_, h, smoothingCoeff);
-        rDeltaT_->internal().assign(h);
+        if (ctx_->nGhosts() > 0) {
+            std::vector<scalar> h = rDeltaT_->internal().toHost();
+            h.resize(static_cast<std::size_t>(nc));
+            fv::fvc::smooth(*polyMesh_, h, smoothingCoeff);
+            rDeltaT_->internal().assign(h);
+        } else {
+            fv::fvc::smooth(ctx_->mesh(), rDeltaT_->internal(), smoothingCoeff);
+        }
         rd = rDeltaT_->internal().data();
     }
     logScale("Smoothed flow time scale min/max");
